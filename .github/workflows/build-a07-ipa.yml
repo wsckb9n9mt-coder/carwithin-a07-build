@@ -3,8 +3,9 @@ name: Build A07 IPA
 # 在 GitHub 云端 macOS runner 上编译长安启源 A07 适配工程，产出未签名 IPA。
 # 用法：把本工程推到自己的 GitHub 仓库（公开仓库可免费使用 macOS runner），
 #       Actions 会自动构建；也可在 Actions 页面手动触发 workflow_dispatch。
-# 说明：产出的是未签名 IPA，要在真机安装需自行用 Apple 签名材料重签，
-#       CarPlay 完整播放还需要有效的 MFi 身份。
+# 说明：产出的是未签名 IPA，要在真机安装需自行用 Apple 签名材料重签。
+#       App/BundledIdentity/ 内已打包 MFi 配件身份（certificate.p7b/leaf.cer/private.x963），
+#       用于 app 内部的 CarPlay 配件认证（MFiSAP）；该身份沿用 CarWithin 官方 v1.0.10 IPA 的教育/测试资源。
 
 on:
   push:
