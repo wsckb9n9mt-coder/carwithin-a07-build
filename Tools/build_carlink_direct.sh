@@ -32,6 +32,47 @@ else:
     assert patched in source
 PY
 
+python3 - "$upstream/rust/oxp-clink/src/protocol/auth.rs" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+original = '[1, 0x0501, 0x0701, 0x0901].contains(&f.number(1)?)'
+patched = '[1, 0x0501, 0x0601, 0x0701, 0x0901].contains(&f.number(1)?)'
+if original in source:
+    assert source.count(original) == 1
+    path.write_text(source.replace(original, patched))
+else:
+    assert source.count(patched) == 1
+PY
+
+# 此 iPhone 输出没有 AAC 媒体入口，声音走蓝牙；不能在 WFD/PMT 宣告一个永远不发送的音轨。
+python3 - "$upstream/rust/oxp-clink/src/wfd.rs" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+original = '        self.decoders = supported;'
+patched = '        self.audio = false; // QiYuan Link: video-only transport, audio stays on Bluetooth.\n' + original
+if patched not in source:
+    assert source.count(original) == 1
+    path.write_text(source.replace(original, patched))
+else:
+    assert source.count(patched) == 1
+PY
+
+swift "$root/Tools/CarLinkAppIcon.swift" "$root/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" "$upstream/rust/oxp-clink/src/qiyuan_icon.png"
+# 生成真实匹配的启动素材与集成测试帧；不得移除媒体工作线程的尺寸一致性检查。
+swiftc -swift-version 5 -parse-as-library "$root"/Sources/TDSCarKitCore/{Binary,Localization,AnnexB,VideoCodec}.swift \
+    "$root"/App/{NinebotProtocol,NinebotH264Encoder,TailingH264Decoder}.swift "$root/Tools/CarLinkPlaceholder.swift" -o "$work/make-placeholder"
+"$work/make-placeholder" "$upstream/kotlin/clink/src/main/resources/qiyuan-placeholder-1280x640.h264" \
+    "$upstream/kotlin/clink/src/main/resources/qiyuan-live-1280x640.h264"
+python3 "$root/Tools/patch_carlink_shutdown.py" "$upstream"
+python3 "$root/Tools/patch_carlink_control.py" "$upstream"
+python3 "$root/Tools/patch_carlink_display.py" "$upstream"
+
 export CARGO_TARGET_DIR="$work/target"
 cargo build --locked --release --manifest-path "$manifest" --target aarch64-apple-ios
 cat > "$work/output.xcconfig.tmp" <<'EOF'

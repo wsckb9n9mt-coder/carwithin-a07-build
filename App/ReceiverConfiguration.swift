@@ -61,6 +61,8 @@ struct ReceiverConfiguration {
     var zxmotoPort: UInt16 = 11111
     var tailingPhoneInfo: TailingPhoneInfo?
     var carLinkHeadUnitAddress: String?
+    /// 当前车机的配对端口；蓝牙返回 0 时由建链层采用协议默认值 57209。
+    var carLinkAuthPort: UInt16 = 57209
 
     static func validCarLinkAddress(_ address: String) -> Bool {
         var parsed = in_addr()
@@ -251,6 +253,9 @@ struct ReceiverConfiguration {
         }
         if let declaredProtocolOutput, declaredProtocolOutput.address == address {
             throw ConfigurationError(CWL("仪表地址不能与本机地址相同。"))
+        }
+        if carLinkHeadUnitAddress != nil && carLinkAuthPort == 0 {
+            throw ConfigurationError("CarLink 配对端口必须为 1–65535。")
         }
         if let carLinkHeadUnitAddress, !Self.validCarLinkAddress(carLinkHeadUnitAddress) || carLinkHeadUnitAddress == address {
             throw ConfigurationError(CWL("请输入 CarLink 车机的 IPv4 地址。"))

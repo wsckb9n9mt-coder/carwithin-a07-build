@@ -7,6 +7,9 @@ let package = Package(
     targets: [
         .target(name: "CTDSCarKitCrypto", linkerSettings: [.linkedFramework("Security", .when(platforms: [.iOS, .macOS]))]),
         .target(name: "TDSCarKitCore", dependencies: ["CTDSCarKitCrypto"]),
+        // 车机发现与网络引导的纯协议代码可在云端测试，不依赖 iPhone 蓝牙硬件。
+        .target(name: "QiYuanLinkCore"),
+        .testTarget(name: "QiYuanLinkCoreTests", dependencies: ["QiYuanLinkCore"]),
         .testTarget(name: "TDSCarKitCoreTests", dependencies: ["TDSCarKitCore"])
     ]
 )

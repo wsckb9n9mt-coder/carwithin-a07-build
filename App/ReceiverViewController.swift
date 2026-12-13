@@ -95,6 +95,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var waitingForNetwork = false
     private var networkRestartCount = 0
     private var localStartupID: UUID?
+    /// 主队列上的退出标记；只有接收器确认旧生命周期结束才清除，期间禁止重新建链。
+    private var carLinkStopID: UUID?
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
     private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
@@ -233,6 +235,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var instrumentAutoStartProbing = false
     private var instrumentAutoStartSuppressed: String?
     private var instrumentAutoStartGeneration = UUID()
+    private var carLinkAutoDiscovery: CarLinkDiscovery? // 前台检测用；实际建链由连接页接管新会话。
+    private var carLinkAutoObservation: AnyCancellable?
+    private var carLinkAutoNextScan: TimeInterval = 0 // systemUptime 下次允许扫描的秒数，避免空车附近连续扫描。
+    private var carLinkAutoSuppressed = false // 手动停止后保持抑制，重新打开自动启动开关才解除。
+    private var carLinkFreshRetries = 0 // 每次用户开始连接最多重新建链一次，只处理地址失效，不重试认证拒绝。
+    private var carLinkFreshRetryID: UUID? // stop 清除，防止用户停止后迟到任务又打开连接页。
 
     /// 春风 5 寸 / 6.2 寸共用地址与端口，只有画面规格不同。
     private var cfmotoProfile: CfmotoProfile? {
@@ -565,7 +573,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// NS125LA 实车上，关闭音频能力时 iPhone 没有请求视频流。
     private var audioRequiredForInstrument: Bool { outputMode == .sundiroNS125LA || outputMode == .zongshenRT150E || outputMode == .ufr150vvl || outputMode.motorcycleProfile?.pxcProfile.pxcVariant == .easyConnLegacy }
     private let carLinkHeadUnitAddressField = UITextField()
+    /// 手动模式使用的配对端口；蓝牙建链完成时改为车机本轮返回的值。
+    private let carLinkAuthPortField = UITextField()
+    /// 最近一次成功取址的非秘密摘要，仅在本进程内保存；发起新建链时清除，不作为配对成功证据。
+    private var preparedCarLinkInfo: CarLinkConnectionInfo?
+    /// 接管建链页的 BLE 会话，避免 Wi-Fi 尚在交接时因页面销毁而断开；新建链或配对验证完成时停止。
+    private var carLinkBootstrapConnection: CarLinkDiscovery?
     private weak var carLinkPairingAlert: UIAlertController?
+    /// 本轮建链提前输入的连接码；仅主队列访问，提交一次或停止时清除，不写设置／日志。
+    private var carLinkPreparedPIN: CarLinkPendingPIN?
     private var manualCarLinkAddress: String {
         (carLinkHeadUnitAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -971,7 +987,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         carLifeCard.addArrangedSubview(carLifeSettings)
         stack.addArrangedSubview(carLifeCard)
         configureConnectionCard(carLinkCard, title: "CarLink", symbol: "car.rear.fill", color: .systemIndigo,
-            instructions: CWL("加入车机可访问的 Wi-Fi，打开车机上的 ICCOA CarLink，再启动 CarPlay。"), status: carLinkCardStatus)
+            instructions: "先打开车机 ICCOA CarLink，点击下方按钮发现车机并完成网络准备，再启动本机 CarPlay。", status: carLinkCardStatus)
+        let discoverCarLink = UIButton(type: .system)
+        discoverCarLink.configuration = .filled()
+        discoverCarLink.configuration?.title = "发现并连接车机"
+        discoverCarLink.addAction(UIAction { [weak self] _ in self?.presentCarLinkSetup() }, for: .touchUpInside)
+        carLinkCard.addArrangedSubview(discoverCarLink)
+        let carLinkDetails = UIButton(type: .system)
+        carLinkDetails.configuration = .tinted()
+        carLinkDetails.configuration?.title = "连接信息与 CarLink 配对验证"
+        carLinkDetails.addAction(UIAction { [weak self] _ in self?.presentCarLinkConnectionInfo() }, for: .touchUpInside)
+        carLinkCard.addArrangedSubview(carLinkDetails)
         let carLinkSettings = UIButton(type: .system)
         carLinkSettings.configuration = .tinted()
         carLinkSettings.configuration?.title = CWL("连接设置")
@@ -1571,6 +1597,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         default: codec = screen?.supportsH265 == true ? .h265 : .h264
         }
         if outputMode != .browser { codec = .h264 }
+        // A07 已报告显示区域 2560×1280；2:1 画布避免把 16:9 内容再次缩放并加边。
+        // 当前车机宣告的 H.264 Level 3.1 尚未证明支持原生 2560 分辨率，先保持合法的 1280 宽度。
+        if outputMode == .carLinkDirect { width = 1280; height = 640; fps = 30; codec = .h264 }
         let defaultIconWidth = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
         let iconWidth = followsCarScreen ? screen?.iconWidthMM ?? defaultIconWidth : defaultIconWidth
         return DisplayPlan(width: width, height: height, fps: fps, codec: codec, iconWidthMM: iconWidth)
@@ -1938,7 +1967,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             config.zxmotoAddress = address.isEmpty ? outputMode.zxmotoPresetAddress : address
             config.zxmotoPort = UInt16(zxmotoPortField.text ?? "") ?? 11111
         }
-        if outputMode == .carLinkDirect { config.carLinkHeadUnitAddress = carLinkAddress }
+        if outputMode == .carLinkDirect {
+            config.carLinkHeadUnitAddress = carLinkAddress
+            // 保留无效值为 0，交由配置校验统一报错，避免悄悄改连默认端口。
+            config.carLinkAuthPort = UInt16(carLinkAuthPortField.text ?? "") ?? 0
+        }
         config.carLifeEnabled = outputMode == .carLife
         let carLifeAddress = (carLifeAddressField.text ?? "").trimmingCharacters(in: .whitespaces)
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
@@ -2293,6 +2326,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     @objc private func toggleReceiver() {
+        guard carLinkStopID == nil else { statusLabel.text = "正在退出上一轮 CarLink，请稍候…"; return }
         if running || waitingForNetwork { stop(); return }
         stopVogeTestPattern()
         let startupAt = ProcessInfo.processInfo.systemUptime
@@ -2425,6 +2459,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
+            // 两个回调均由 NativeReceiver 切回主队列；旧轮次不能放行本轮启动门控。
+            var sourceStartup = CarLinkSourceStartupGate(requiresAuthentication: outputMode == .carLinkDirect)
+            let startLocalSource: (UInt16) -> Void = { [weak self] port in
+                guard let self, self.running, self.localStartupID == startupID else { return }
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
+                self.log("本机 CarPlay 启动计时：控制监听及所需车机认证就绪，累计 \(elapsed) ms")
+                var live = config; live.port = port
+                self.controlBrowser.start()
+                self.sameDevice.start(configuration: live, identity: identity)
+            }
+            receiver.onCarLinkAuthenticated = nil
+            if outputMode == .carLinkDirect {
+                receiver.onCarLinkAuthenticated = { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.carLinkPreparedPIN?.clear()
+                    self.carLinkPreparedPIN = nil
+                    if let port = sourceStartup.authenticationSucceeded() { startLocalSource(port) }
+                }
+                receiver.onCarLinkState = { [weak self] message in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.updateCarLinkStatus(message)
+                }
+                receiver.onCarLinkFailure = { [weak self] message in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.log("[CarLink 收尾] 当前车机会话失败或结束，停止本机 CarPlay：\(message)")
+                    let retry = message.hasPrefix("CarLink 已停止：本轮 Wi-Fi IPv4") && self.carLinkFreshRetries == 0
+                    self.stop(allowInstrumentAutoRestart: retry)
+                    self.updateCarLinkStatus(message)
+                    self.statusLabel.text = message
+                    if retry {
+                        self.carLinkFreshRetries += 1
+                        let token = UUID()
+                        self.carLinkFreshRetryID = token
+                        self.log("CarLink 地址失效：等待旧资源退出后重新进行一次完整建链，不复用旧端点")
+                        self.retryCarLinkAfterClose(token, deadline: ProcessInfo.processInfo.systemUptime + 10)
+                    }
+                }
+                receiver.onCarLinkPairing = { [weak self] request, id in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.presentCarLinkPairing(request, id: id)
+                }
+                receiver.onCarLinkPairingEnded = { [weak self] in
+                    guard let self, self.localStartupID == startupID else { return }
+                    self.carLinkPairingAlert?.dismiss(animated: true)
+                }
+            }
             receiver.onProjectionVideoReady = { [weak self] in
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
@@ -2434,11 +2514,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
-                let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
-                self.log("本机 CarPlay 启动计时：控制监听就绪，累计 \(elapsed) ms")
-                var live = config; live.port = port
-                self.controlBrowser.start()
-                self.sameDevice.start(configuration: live, identity: identity)
+                if let ready = sourceStartup.listenerReady(port) {
+                    startLocalSource(ready)
+                } else {
+                    self.log("[CarLink 启动顺序] 本地监听已就绪，先完成车机连接码／快速认证，暂不启动本机 CarPlay 源")
+                }
             }
             prepareExternalOutput(configuration: config)
             let requestNinebotNavigation: (() -> Void)? = retriesNinebotNavigation && ninebotVehicle?.garage.selected != nil
@@ -2603,6 +2683,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func watchStartupAddress(_ initialAddress: String) {
         networkStartupTask?.cancel()
+        // CarLink 的车机候选地址来自本轮建链，不能在换网后沿用旧候选自动重启到新网络。
+        // 由 CarLinkDirect 持续核对本机地址并结束失效会话，其余输出保留原有启动恢复策略。
+        guard outputMode != .carLinkDirect else {
+            networkStartupTask = nil
+            return
+        }
         networkStartupTask = Task { [weak self] in
             var candidate: String?
             var stableSamples = 0
@@ -2630,15 +2716,34 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func stop(keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false,
                       preservingProjectionActivity: Bool = false, allowInstrumentAutoRestart: Bool = false) {
+        carLinkFreshRetryID = nil
+        let waitsForCarLink = (running && outputMode == .carLinkDirect) || carLinkStopID != nil
+        let stopID = UUID()
+        if waitsForCarLink { carLinkStopID = stopID }
         if !preservingProjectionActivity { endProjectionActivity() }
         handlebarBluetooth.stop()
         if !keepVehicleNavigation { stopVehicleProjection() }
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = allowInstrumentAutoRestart ? nil : instrumentAutoStartEndpoint()?.key
+        if outputMode == .carLinkDirect, !allowInstrumentAutoRestart {
+            carLinkAutoSuppressed = true
+            stopCarLinkAutoDiscovery()
+        }
         if !keepVehicleNavigation {
             antBMS.setReceiving(false)
         }
         localStartupID = nil
+        carLinkPreparedPIN?.clear()
+        carLinkPreparedPIN = nil
+        carLinkBootstrapConnection?.recordNetworkStep("停止当前本机 CarPlay，释放本轮 BLE，清除自动取得的车机端点")
+        carLinkBootstrapConnection?.stop()
+        carLinkBootstrapConnection = nil
+        if preparedCarLinkInfo != nil {
+            carLinkHeadUnitAddressField.text = ""
+            carLinkAuthPortField.text = "57209"
+            UserDefaults.standard.removeObject(forKey: "carLinkHeadUnitAddress")
+        }
+        preparedCarLinkInfo = nil
         receiver.onProjectionVideoReady = nil
         networkStartupTask?.cancel()
         networkStartupTask = nil
@@ -2680,13 +2785,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         hondaMirrorButton.isEnabled = true
         hondaMirrorButton.setTitle(CWL("恢复仪表投屏页"), for: .normal)
         displayedVideo = false; didRequestImmediatePiP = false
-        receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
+        receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop()
+        receiver.stop { [weak self] in
+            guard let self, self.carLinkStopID == stopID else { return }
+            self.carLinkStopID = nil
+            guard !self.running else { return }
+            self.statusLabel.text = "已停止"
+            self.updateCarLinkStatus("上一轮已退出，可重新发现并连接车机。")
+            self.log("[CarLink 收尾] 接收器已确认旧生命周期退出，允许下一轮建链；不代表车机界面已完成返回")
+        }
         receiverBrowser.stop()
         modeControl.isEnabled = true
         UIApplication.shared.isIdleTimerDisabled = false; setEditing(true)
         modeChanged()
-        statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : CWL("已停止")
-        log(CWL("CarPlay 接收已停止"))
+        statusLabel.text = waitsForCarLink ? "正在退出 CarLink，请稍候…" : (identity == nil ? CWL("需要导入 MFi 身份") : CWL("已停止"))
+        log(waitsForCarLink ? "[CarLink 收尾] 已请求停止，等待后台资源释放后再允许新建链" : CWL("CarPlay 接收已停止"))
     }
 
     private func clearStartupHint() {
@@ -2713,7 +2826,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         outputMode.zeehoProfile != nil && outputMode != .qjSaisai450
     }
     private var supportsInstrumentAutoStart: Bool {
-        outputMode.cfmoto || isZeehoAutoStartOutput || outputMode == .tailing ||
+        outputMode == .carLinkDirect || outputMode.cfmoto || isZeehoAutoStartOutput || outputMode == .tailing ||
             outputMode.ninebotMode != nil || outputMode == .shouqu || outputMode.motorcycleProfile?.autoStartPxcProfile != nil
     }
     private func instrumentAutoStartEndpoint() -> (local: String, targets: [String], key: String, phoneType: PxcAutoStartProbe.PhoneType, ninebot: NinebotOutput.Mode?, shouqu: Bool, easyConn: CfmotoProfile?)? {
@@ -2750,12 +2863,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartSwitch.setOn(enabled, animated: false)
         connectionAutoStartSwitch.setOn(enabled, animated: false)
         UserDefaults.standard.set(enabled, forKey: "experimentalInstrumentAutoStart")
+        carLinkAutoSuppressed = false
+        if !enabled { stopCarLinkAutoDiscovery() }
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = nil
         ensureInstrumentAutoStartTimer()
     }
     private func ensureInstrumentAutoStartTimer() {
         guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {
+            stopCarLinkAutoDiscovery()
             instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
             return
         }
@@ -2765,6 +2881,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     private func probeInstrumentAutoStart() {
+        if outputMode == .carLinkDirect {
+            probeCarLinkAutoStart()
+            return
+        }
+        stopCarLinkAutoDiscovery()
         if !outputMode.cfmoto, ReceiverConfiguration.wifiIPv4Address() == nil {
             instrumentAutoStartSuppressed = nil
         }
@@ -2888,8 +3009,53 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zxmotoPortField.isEnabled = value
         carLifeAddressField.isEnabled = value
         carLinkHeadUnitAddressField.isEnabled = value
+        carLinkAuthPortField.isEnabled = value
     }
+    /// 复用现有自动启动开关，汽车只做 BLE 检测，不向电动自行车协议端口发探测。
+    private func probeCarLinkAutoStart() {
+        guard instrumentAutoStartSwitch.isOn, !carLinkAutoSuppressed, !running, !waitingForNetwork,
+              carLinkStopID == nil, carLinkFreshRetryID == nil, identity != nil, modeControl.selectedSegmentIndex == 1,
+              UIApplication.shared.applicationState == .active,
+              presentedViewController == nil,
+              let saved = UserDefaults.standard.string(forKey: "qiYuanCarLinkVehicleID"),
+              let id = UUID(uuidString: saved) else { stopCarLinkAutoDiscovery(); return }
+        if let scanner = carLinkAutoDiscovery {
+            if scanner.bluetoothReady, !scanner.scanning, !scanner.busy,
+               ProcessInfo.processInfo.systemUptime >= carLinkAutoNextScan {
+                carLinkAutoNextScan = ProcessInfo.processInfo.systemUptime + 30
+                scanner.startScan()
+            }
+            return
+        }
+        let scanner = CarLinkDiscovery(onLog: { [weak self] in self?.log($0) })
+        carLinkAutoDiscovery = scanner
+        carLinkAutoObservation = scanner.$bluetoothReady.combineLatest(scanner.$devices).sink { [weak self, weak scanner] _, _ in
+            DispatchQueue.main.async {
+                guard let self, let scanner, self.carLinkAutoDiscovery === scanner,
+                      self.outputMode == .carLinkDirect, !self.running, self.carLinkStopID == nil,
+                      self.presentedViewController == nil, UIApplication.shared.applicationState == .active else { return }
+                if scanner.devices.contains(where: { $0.id == id }) {
+                    self.log("CarLink 自动连接：前台发现上次选中的车机，进入完整建链；尚未验证网络或身份")
+                    self.stopCarLinkAutoDiscovery()
+                    self.presentCarLinkSetup()
+                } else if scanner.bluetoothReady, !scanner.scanning,
+                          ProcessInfo.processInfo.systemUptime >= self.carLinkAutoNextScan {
+                    self.carLinkAutoNextScan = ProcessInfo.processInfo.systemUptime + 30
+                    scanner.startScan()
+                }
+            }
+        }
+    }
+
+    /// 仅释放空闲检测器，不影响已交给连接页或主会话的 BLE；重新到前台允许立即扫描。
+    private func stopCarLinkAutoDiscovery() {
+        carLinkAutoObservation?.cancel(); carLinkAutoObservation = nil
+        carLinkAutoDiscovery?.stop(); carLinkAutoDiscovery = nil
+        carLinkAutoNextScan = 0
+    }
+
     @objc private func willResignActive() {
+        stopCarLinkAutoDiscovery()
         guard running else { return }
         // Normally already running; retry if foreground activation failed.
         if keepAliveSwitch.isOn { keepAlive.start() }
@@ -3234,7 +3400,8 @@ extension ReceiverViewController {
         reloadVehiclePresets()
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
+        // 独立 Bundle ID 的首次安装默认进入本项目的车机直连入口，保留已有输出选择。
+        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .carLinkDirect
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
         let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
@@ -3304,6 +3471,9 @@ extension ReceiverViewController {
         zxmotoPortField.addTarget(self, action: #selector(saveZXMotoSettings), for: .editingDidEnd)
         updateZxMotoStatus(CWL("等待启动 CarPlay。"))
         carLinkHeadUnitAddressField.text = defaults.string(forKey: "carLinkHeadUnitAddress")
+        carLinkAuthPortField.text = defaults.string(forKey: "qiYuanCarLinkAuthPort") ?? "57209"
+        carLinkAuthPortField.keyboardType = .numberPad
+        carLinkAuthPortField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         carLinkHeadUnitAddressField.keyboardType = .decimalPad
         carLinkHeadUnitAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         updateCarLinkStatus(CWL("等待启动 CarPlay。"))
@@ -3354,6 +3524,7 @@ extension ReceiverViewController {
         UserDefaults.standard.set(importedVehicle?.id, forKey: "importedVehiclePresetID")
         UserDefaults.standard.set(importedVehicle == nil ? outputMode.rawValue : HeadUnitOutput.browser.rawValue, forKey: "headUnitOutputV2")
         UserDefaults.standard.set(carLinkHeadUnitAddressField.text ?? "", forKey: "carLinkHeadUnitAddress")
+        UserDefaults.standard.set(carLinkAuthPortField.text ?? "57209", forKey: "qiYuanCarLinkAuthPort")
         UserDefaults.standard.set(carLifeAddressField.text ?? "", forKey: "carLifeAddress")
         UserDefaults.standard.set(zeehoAddressField.text ?? "", forKey: "zeehoAddress")
         UserDefaults.standard.set(zeehoSEPlusAddressField.text ?? "", forKey: "zeehoSEPlusAddress")
@@ -3757,6 +3928,11 @@ extension ReceiverViewController {
     }
 
     private func checkForUpdates(manual: Bool = true) {
+        // 开发分支使用私有仓库的构建产物更新，避免把上游正式版误装回本项目。
+        if Bundle.main.object(forInfoDictionaryKey: "CarWithinDevelopmentBuild") as? Bool == true {
+            if manual { alert("CarWithin 开发版", "请从你的 CarWithin 仓库 Actions 下载本项目的更新包。") }
+            return
+        }
         guard UIApplication.shared.applicationState == .active, !checkingForUpdates else { return }
         if !manual {
             guard canAutomaticallyCheckUpdates, AppUpdatePolicy().shouldCheck() else { return }
@@ -5105,8 +5281,13 @@ extension ReceiverViewController {
 
     private func carLinkDirectSections() -> [SettingsSection] {
         [
+            SettingsSection("A07 连接准备", footer: "可在没有 MFi 配件身份时独立测试发现和网络引导。完成网络准备后，仍需验证 CarLink 配对。", [
+                .action("发现并连接车机", icon: ("antenna.radiowaves.left.and.right", .systemIndigo)) { [weak self] in self?.presentCarLinkSetup() },
+                .action("连接信息与 CarLink 配对验证") { [weak self] in self?.presentCarLinkConnectionInfo() }
+            ]),
             SettingsSection(HeadUnitOutput.carLinkDirect.title, footer: CWL("使用车机热点时可以留空。共用路由器时请填写车机 IP。自动取得的网关地址仅用于尝试连接。"), [
                 .field(CWL("车机 IP 地址"), carLinkHeadUnitAddressField, placeholder: CWL("留空使用 Wi-Fi 网关")),
+                .field("配对端口", carLinkAuthPortField, placeholder: "57209"),
                 .info(manualCarLinkAddress.isEmpty ? CWL("Wi-Fi 网关（自动）") : CWL("连接地址"),
                        carLinkAddress.isEmpty ? CWL("未取得 IPv4 地址") : carLinkAddress)
             ]),
@@ -5114,8 +5295,118 @@ extension ReceiverViewController {
         ]
     }
 
+    /// 地址失效只重建一次；轮询最多 10 秒，旧生命周期未结束、后台或手动停止时不能重开。
+    private func retryCarLinkAfterClose(_ token: UUID, deadline: TimeInterval) {
+        guard carLinkFreshRetryID == token else { return }
+        guard outputMode == .carLinkDirect, !running, UIApplication.shared.applicationState == .active,
+              ProcessInfo.processInfo.systemUptime < deadline else {
+            carLinkFreshRetryID = nil
+            carLinkAutoSuppressed = true
+            return
+        }
+        if carLinkStopID == nil, presentedViewController == nil {
+            carLinkFreshRetryID = nil
+            presentCarLinkSetup(isRetry: true)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.retryCarLinkAfterClose(token, deadline: deadline) }
+        }
+    }
+
+    /// 使用同一 App 的车机建链结果更新现有输出配置；不另建媒体接收端。
+    /// 口令只交给上游 Wi-Fi 配置，不拼进日志；上游在保存预设或启动时写入本机钥匙串。
+    private func presentCarLinkSetup(isRetry: Bool = false) {
+        stopCarLinkAutoDiscovery()
+        guard carLinkStopID == nil else {
+            updateCarLinkStatus("正在退出上一轮 CarLink，请等待完成后再扫描。")
+            return
+        }
+        guard !running else {
+            alert("请先停止 CarPlay", "切换车机网络会中断当前会话。")
+            return
+        }
+        if !isRetry { carLinkFreshRetries = 0; carLinkFreshRetryID = nil }
+        // 建链事件与媒体事件使用同一日志入口；页面关闭或再次扫描不会清空本地诊断文件。
+        let setup = CarLinkSetupViewController(onLog: { [weak self] line in self?.log(line) })
+        setup.onCancelled = { [weak self] in self?.carLinkAutoSuppressed = true }
+        carLinkBootstrapConnection?.recordNetworkStep("用户开始新一轮建链，释放上一轮保留的 BLE")
+        carLinkBootstrapConnection?.stop()
+        carLinkBootstrapConnection = nil
+        preparedCarLinkInfo = nil
+        carLinkPreparedPIN?.clear()
+        carLinkPreparedPIN = nil
+        setup.onPrepared = { [weak self] result in
+            guard let self else { return }
+            self.carLinkBootstrapConnection = result.bootstrapConnection
+            self.carLinkPreparedPIN = result.pendingPIN
+            result.bootstrapConnection.recordNetworkStep("主界面已接管 BLE；网络地址就绪，等待 CarLink 配对验证")
+            self.carLinkHeadUnitAddressField.text = result.headUnitAddress
+            self.carLinkAuthPortField.text = String(result.port)
+            self.ipField.text = result.localAddress
+            self.ssidField.text = result.bootstrap.ssid
+            self.passwordField.text = result.bootstrap.passphrase
+            self.openNetworkSwitch.isOn = false
+            // 当前版本的本机 CarPlay 仅接受 1–196 信道；未知频率不伪造信道，提示用户核对。
+            let channel = result.bootstrap.compatibleWiFiChannel
+            if let channel { self.channelField.text = String(channel) }
+            self.updateCarLinkStatus("网络准备完成：\(result.headUnitAddress):\(result.port)。尚未验证配对和画面。" + (channel == nil ? " 请在 Wi-Fi 设置核对频段和信道。" : ""))
+            self.refreshNetworkSummary()
+            self.reloadVisibleSettings()
+            // 留在同一个 App 内，继续沿用原媒体输出配置；不启动其他 App 或读取对方资源。
+            self.preparedCarLinkInfo = CarLinkConnectionInfo(ssid: result.bootstrap.ssid, localAddress: result.localAddress,
+                headUnitAddress: result.headUnitAddress, pairingPort: result.port, channel: channel)
+            // 身份是否成功载入决定后续流程；有身份时不走“配对后立即停止”的诊断会话。
+            if self.identity != nil {
+                self.modeControl.selectedSegmentIndex = 1
+                self.log("[CarLink 建链] Wi-Fi 地址交接完成，已载入身份，启动完整本机 CarPlay／CarLink 流程；尚未实车确认出画")
+                self.toggleReceiver()
+            } else {
+                self.carLinkPreparedPIN?.clear()
+                self.carLinkPreparedPIN = nil
+                self.log("[CarLink 建链] Wi-Fi 地址交接完成，缺少身份，自动打开车机侧配对验证；不启动 MFi 或视频")
+                self.presentCarLinkConnectionInfo(autoStart: true)
+            }
+        }
+        let navigation = UINavigationController(rootViewController: setup)
+        var presenter: UIViewController = settingsNavigation ?? self
+        while let presented = presenter.presentedViewController { presenter = presented }
+        presenter.present(navigation, animated: true)
+    }
+
+    /// 在同 App 验证车机侧配对；不把缓存参数视为当前网络仍然有效的证明。
+    private func presentCarLinkConnectionInfo(autoStart: Bool = false) {
+        guard !running, let info = preparedCarLinkInfo,
+              info.localAddress == ReceiverConfiguration.wifiIPv4Address(), info.ssid == ssidField.text else {
+            alert("请先完成网络准备", "停止 CarPlay 并完成车机建链后，可查看本轮连接信息。网络或配置改变后请重新建链。")
+            return
+        }
+        let connectionInfo = CarLinkConnectionInfoViewController(info: info, autoStart: autoStart)
+        connectionInfo.onLog = { [weak self] line in self?.log(line) }
+        connectionInfo.onAuthenticated = { [weak self] in
+            guard let self else { return }
+            self.carLinkBootstrapConnection?.recordNetworkStep("CarLink 配对验证已完成，释放本次测试保留的 BLE")
+            self.carLinkBootstrapConnection?.stop()
+            self.carLinkBootstrapConnection?.clearNetworkInformation()
+            self.carLinkBootstrapConnection = nil
+        }
+        var presenter: UIViewController = settingsNavigation ?? self
+        while let presented = presenter.presentedViewController { presenter = presented }
+        presenter.present(UINavigationController(rootViewController: connectionInfo), animated: true)
+    }
+
     private func presentCarLinkPairing(_ request: CarLinkDirect.PairingRequest, id: UUID) {
         guard running, outputMode == .carLinkDirect else { return }
+        if request == .pin, let prepared = carLinkPreparedPIN {
+            carLinkPreparedPIN = nil
+            let vehicle = UserDefaults.standard.string(forKey: "qiYuanCarLinkVehicleID").flatMap(UUID.init(uuidString:))
+            if let vehicle, let value = prepared.take(for: vehicle, now: ProcessInfo.processInfo.systemUptime) {
+                log("[CarLink 配对输入] 使用本轮提前输入的连接码并立即提交；未记录内容，尚未证明车机接受")
+                carLinkBootstrapConnection?.recordNetworkStep("本轮提前输入已交给 CarLink 配对；请对照 BLE 持续时间核对认证请求时机，未记录内容")
+                receiver.replyToCarLinkPairing(value, request: id)
+                return
+            }
+            prepared.clear()
+            log("[CarLink 配对输入] 提前输入已过期或不匹配当前车机，重新询问本轮连接码")
+        }
         let title = request == .pin ? CWL("输入 CarLink 配对码") : CWL("替换 CarLink 配对")
         let message = request == .pin ? CWL("输入车机屏幕上显示的六位数字。") : CWL("车机请求替换此前保存的配对。请核对车机后再确认。")
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
@@ -5274,8 +5565,8 @@ extension ReceiverViewController {
         let controller = page(CWL("日志")) { [unowned self] in
             let debugEnabled = LocalDiagnosticLog.isDebugModeEnabled
             let footer = debugEnabled
-                ? CWL("最近 200 条。调试模式已开启，可以查看和分享已存储的日志。")
-                : CWL("最近 200 条。调试模式已关闭，诊断日志仍可导出。")
+                ? CWL("最近 200 条。CarLink 建链按会话与扫描追加记录；调试模式已开启，可以查看和分享已存储的日志。")
+                : CWL("最近 200 条。CarLink 建链按会话与扫描追加记录；调试模式已关闭，诊断日志仍可导出。")
             return [
                 SettingsSection(footer: footer, [.view(logView)]),
                 SettingsSection([
@@ -5410,8 +5701,8 @@ extension ReceiverViewController {
     }
 
     private func instrumentAutoStartSection(control: UISwitch) -> SettingsSection {
-        SettingsSection(CWL("仪表自动启动（实验）"), footer: CWL("默认关闭。支持的档位会在输出设置显示此开关。加入仪表 Wi-Fi 后，退出设置并保持 App 在前台。收到仪表应答后会自动启动。手动停止后，可重新打开开关以在同一网络重试。"), [
-            .control(CWL("检测到仪表后自动启动"), icon: ("bolt.car.fill", .systemOrange), control)
+        SettingsSection(CWL("自动启动（实验）"), footer: outputMode == .carLinkDirect ? "保持 App 在前台，发现上次选择的车机后自动进入连接流程。首次或网络变更仍可能需要系统 Wi-Fi 操作；手动停止后重新开启此开关可恢复自动连接。" : CWL("默认关闭。支持的档位会在输出设置显示此开关。加入仪表 Wi-Fi 后，退出设置并保持 App 在前台。收到仪表应答后会自动启动。手动停止后，可重新打开开关以在同一网络重试。"), [
+            .control(outputMode == .carLinkDirect ? "检测到车机后自动连接" : CWL("检测到仪表后自动启动"), icon: ("bolt.car.fill", .systemOrange), control)
         ])
     }
 

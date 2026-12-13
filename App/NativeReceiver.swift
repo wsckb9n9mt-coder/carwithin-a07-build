@@ -98,6 +98,7 @@ final class NativeReceiver {
     private lazy var carLink = CarLinkRelay(queue: queue)
     var onCarLifeState: ((String) -> Void)?
     var onCarLinkState: ((String) -> Void)?
+    var onCarLinkFailure: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
     /// Main thread: the primary browser's screen changed.
@@ -112,6 +113,8 @@ final class NativeReceiver {
     var onLog: ((String) -> Void)?
     var onListening: ((UInt16) -> Void)?
     var onStartupMilestone: ((CarPlayMediaSession.StartupMilestone) -> Void)?
+    /// 仅在车机侧 CarLink 认证通过后回到主队列；监听端口就绪或提交连接码不触发。
+    var onCarLinkAuthenticated: (() -> Void)?
     var onControlVerified: (() -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onProjectionVideoReady: (() -> Void)?
@@ -184,6 +187,11 @@ final class NativeReceiver {
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true,
                preferredViewer: UUID? = nil, requestNinebotNavigation: (() -> Void)? = nil) {
         let listening = onListening
+        let carLinkState = onCarLinkState
+        let carLinkFailure = onCarLinkFailure
+        let carLinkPairing = onCarLinkPairing
+        let carLinkPairingEnded = onCarLinkPairingEnded
+        let carLinkAuthenticated = onCarLinkAuthenticated
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
@@ -403,22 +411,33 @@ final class NativeReceiver {
                                    height: configuration.height, fps: configuration.maxFPS)
             }
             if let address = configuration.carLinkHeadUnitAddress, let localIP = ReceiverConfiguration.wifiIPv4Address() {
+                let carLinkRun = self.generation // 隔离前一轮退出期间迟到的认证事件。
+                self.carLinkDirect.onDiagnostic = { [weak self] message in self?.log(message) }
+                self.carLinkDirect.onFailure = { message in
+                    DispatchQueue.main.async { carLinkFailure?(message) }
+                }
                 self.carLinkDirect.onState = { [weak self] status in
                     self?.log(status)
-                    DispatchQueue.main.async { [weak self] in self?.onCarLinkState?(status) }
+                    DispatchQueue.main.async { carLinkState?(status) }
                 }
                 self.carLinkDirect.onPairing = { [weak self] request, id in
-                    DispatchQueue.main.async { [weak self] in self?.onCarLinkPairing?(request, id) }
+                    DispatchQueue.main.async { carLinkPairing?(request, id) }
                 }
                 self.carLinkDirect.onPairingEnded = { [weak self] in
-                    DispatchQueue.main.async { [weak self] in self?.onCarLinkPairingEnded?() }
+                    DispatchQueue.main.async { carLinkPairingEnded?() }
+                }
+                self.carLinkDirect.onAuthenticated = { [weak self] in
+                    guard let self, self.generation == carLinkRun else { return }
+                    self.log("[CarLink 启动顺序] 车机认证已通过，允许本机 CarPlay 源启动；尚未出画")
+                    DispatchQueue.main.async { carLinkAuthenticated?() }
                 }
                 self.carLinkDirect.onTouches = { [weak self] in self?.touches(source: "carlink-direct", $0) }
                 self.carLinkDirect.onControl = { [weak self] in self?.press($0) }
                 self.carLinkDirect.onKeyframe = { [weak self] in self?.requestKeyFrame(reason: CWL("CarLink 直连")) }
-                self.carLinkDirect.start(headUnit: address, localIP: localIP, fps: configuration.maxFPS)
+                self.carLinkDirect.start(headUnit: address, localIP: localIP, fps: configuration.maxFPS,
+                                         authPort: configuration.carLinkAuthPort)
             } else if configuration.carLinkHeadUnitAddress != nil {
-                DispatchQueue.main.async { [weak self] in self?.onCarLinkState?(CWL("请先加入 CarLink 车机可访问的 Wi-Fi。")) }
+                DispatchQueue.main.async { carLinkFailure?(CWL("请先加入 CarLink 车机可访问的 Wi-Fi。")) }
             }
             if let address = configuration.carLinkRelayAddress {
                 self.carLink.onState = { [weak self] status in
@@ -553,7 +572,22 @@ final class NativeReceiver {
         queue.async { [weak self] in self?.carLinkDirect.reply(value, to: request) }
     }
 
-    func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
+    /// completion 在主队列、CarLink 实际退出后调用；旧会话未退出时继续等待，不先开放重连。
+    func stop(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue()
+            if let completion { self.completeStop(completion) }
+        }
+    }
+
+    private func completeStop(_ completion: @escaping () -> Void) {
+        guard !CarLinkDirect.isRetiring else {
+            queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.completeStop(completion) }
+            return
+        }
+        DispatchQueue.main.async(execute: completion)
+    }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.
     func touches(source: String, _ points: [TouchPoint]) {

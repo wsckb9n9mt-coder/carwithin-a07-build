@@ -1,0 +1,85 @@
+name: Build A07 IPA
+
+# 在 GitHub 云端 macOS runner 上编译长安启源 A07 适配工程，产出未签名 IPA。
+# 用法：把本工程推到自己的 GitHub 仓库（公开仓库可免费使用 macOS runner），
+#       Actions 会自动构建；也可在 Actions 页面手动触发 workflow_dispatch。
+# 说明：产出的是未签名 IPA，要在真机安装需自行用 Apple 签名材料重签，
+#       CarPlay 完整播放还需要有效的 MFi 身份。
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a07-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned A07 IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # 沿用 CarWithin 主干的签名标识与权限配置（非实验包 QiYuanLink）
+      TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC
+      TDS_WIFI_ENTITLEMENTS: App/TDSCarKit.entitlements
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Install Rust iOS target
+        run: |
+          rustup target add aarch64-apple-ios
+
+      - name: Build native CarLink library and resources
+        # 该脚本会：拉取固定提交 OpenXPlay-Stream、打基础补丁、生成图标与占位视频、
+        # 打 A07 的 shutdown/control/display 补丁、编译 iOS 静态库、生成 xcconfig。
+        run: bash Tools/build_carlink_direct.sh
+
+      - name: Verify native patches are idempotent
+        run: |
+          python3 Tools/patch_carlink_shutdown.py .local/carlink-direct/upstream
+          python3 Tools/patch_carlink_control.py .local/carlink-direct/upstream
+          python3 Tools/patch_carlink_display.py .local/carlink-direct/upstream
+
+      - name: Run native A07 tests
+        run: |
+          cargo test --locked --manifest-path Native/CarLinkDirect/Cargo.toml
+          python3 Tools/check_carlink_startup.py .local/carlink-direct/upstream
+          cargo test --locked --manifest-path .local/carlink-direct/upstream/rust/oxp-clink/Cargo.toml --lib a07_
+          cargo test --locked --manifest-path .local/carlink-direct/upstream/rust/oxp-clink/Cargo.toml --lib qiyuan_app::tests
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Build unsigned iPhone app
+        run: >-
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit
+          -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'
+          -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/package/Payload
+          cp -R build/ios/Build/Products/Release-iphoneos/TDSCarKit.app build/package/Payload/
+          cd build/package
+          zip -qr ../CarWithin-A07-unsigned.ipa Payload
+          cd ..
+          shasum -a 256 CarWithin-A07-unsigned.ipa > SHA256SUMS
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CarWithin-A07-unsigned
+          path: |
+            build/CarWithin-A07-unsigned.ipa
+            build/SHA256SUMS
+          retention-days: 30
