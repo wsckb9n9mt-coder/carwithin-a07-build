@@ -43,8 +43,11 @@ struct CarLinkPlaceholder {
         let compressed = FrameMailbox<Result<H264EncodedFrame,Error>>()
         let decoded = FrameMailbox<CVPixelBuffer>()
         let failure = FrameMailbox<Error>()
+        // 云构建的 Intel macOS runner 上 VideoToolbox 不支持 ConstrainedBaseline_AutoLevel
+        // （errSecParam -12902）；Baseline_AutoLevel 在 arm64 与 Intel 上均可用。
+        // 下方仍校验 SPS profile_idc==66、level_idc<=31，确保生成的占位素材仍是 Constrained Baseline。
         let encoder = try H264Encoder(width:1280,height:640,fps:30,bitrate:bitrate,
-            profileLevel:kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,output:compressed.store)
+            profileLevel:kVTProfileLevel_H264_Baseline_AutoLevel,output:compressed.store)
         var decoder: TailingH264Decoder?
         var parameters = VideoParameterSets(codec: .h264)
         var result = Data()
