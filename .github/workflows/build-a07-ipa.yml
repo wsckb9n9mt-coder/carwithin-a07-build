@@ -22,8 +22,8 @@ concurrency:
 jobs:
   build:
     name: Build unsigned A07 IPA
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     env:
       # 沿用 CarWithin 主干的签名标识与权限配置（非实验包 QiYuanLink）
       TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC
