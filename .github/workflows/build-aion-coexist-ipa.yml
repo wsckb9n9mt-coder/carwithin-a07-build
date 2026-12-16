@@ -1,0 +1,95 @@
+name: Build Aion Y Plus Coexist IPA
+
+# 埃安 Y Plus ICCOA CarLink 专用构建。
+# 在 A07 适配基线之上追加 Tools/patch_carlink_aion.py：
+#   - 认证请求声明版本 0x0701 -> 0x0601（对齐埃安车机）
+#   - 车机 result=4 拒绝时重新请求连接码并完整认证重试一次
+# 与 A07 workflow 互不干扰（本流程不构建 A07 产物）。
+#
+# 用法：手动在 Actions 页面 Run workflow，或 push 触发（会与 A07 并行构建）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aion-coexist-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned Aion Y Plus IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC.aion
+      TDS_WIFI_ENTITLEMENTS: App/TDSCarKit.entitlements
+      CARLINK_AION: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Install Rust iOS target
+        run: rustup target add aarch64-apple-ios
+
+      - name: Build native CarLink library and resources (Aion auth patch)
+        run: bash Tools/build_carlink_direct.sh
+
+      - name: Verify Aion patch applied
+        run: |
+          grep -q "aion_retried" .local/carlink-direct/upstream/rust/oxp-clink/src/session.rs
+          grep -q "声明版本对齐车机 0x0601" .local/carlink-direct/upstream/rust/oxp-clink/src/protocol/auth.rs
+          python3 Tools/patch_carlink_aion.py .local/carlink-direct/upstream
+
+      - name: Run native tests
+        run: |
+          cargo test --locked --manifest-path Native/CarLinkDirect/Cargo.toml
+          python3 Tools/check_carlink_startup.py .local/carlink-direct/upstream
+          cargo test --locked --manifest-path .local/carlink-direct/upstream/rust/oxp-clink/Cargo.toml --lib a07_
+          cargo test --locked --manifest-path .local/carlink-direct/upstream/rust/oxp-clink/Cargo.toml --lib qiyuan_app::tests
+
+      - name: Set co-exist display name
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          p = 'App/Info.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d['CFBundleDisplayName'] = 'CarWithin 埃安'
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          print('display name ->', d['CFBundleDisplayName'])
+          PY
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Build unsigned iPhone app
+        run: >-
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit
+          -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'
+          -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/package/Payload
+          cp -R build/ios/Build/Products/Release-iphoneos/TDSCarKit.app build/package/Payload/
+          cd build/package
+          zip -qr ../CarWithin-Aion-Coexist-unsigned.ipa Payload
+          cd ..
+          shasum -a 256 CarWithin-Aion-Coexist-unsigned.ipa > SHA256SUMS
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CarWithin-Aion-Coexist-unsigned
+          path: |
+            build/CarWithin-Aion-Coexist-unsigned.ipa
+            build/SHA256SUMS
+          retention-days: 30
