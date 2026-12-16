@@ -73,6 +73,12 @@ python3 "$root/Tools/patch_carlink_shutdown.py" "$upstream"
 python3 "$root/Tools/patch_carlink_control.py" "$upstream"
 python3 "$root/Tools/patch_carlink_display.py" "$upstream"
 
+# 埃安 Y Plus 专用：CARLINK_AION=1 时追加认证版本对齐 + result=4 重试补丁。
+# 默认不启用，A07 构建流程完全不受影响。
+if [[ "${CARLINK_AION:-0}" == "1" ]]; then
+    python3 "$root/Tools/patch_carlink_aion.py" "$upstream"
+fi
+
 export CARGO_TARGET_DIR="$work/target"
 cargo build --locked --release --manifest-path "$manifest" --target aarch64-apple-ios
 cat > "$work/output.xcconfig.tmp" <<'EOF'
